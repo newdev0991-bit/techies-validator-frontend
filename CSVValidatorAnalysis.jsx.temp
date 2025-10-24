@@ -1,0 +1,558 @@
+'use client';
+
+import React, { useState } from 'react';
+import Papa from 'papaparse';
+import {
+  CheckCircle, XCircle, AlertTriangle, FileText, Brain, Clock, Download, RefreshCw,
+  Upload, File as FileIcon, Search, Filter, Phone, MapPin, ArrowUpDown, Loader2
+} from 'lucide-react';
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || '';
+
+/* ---------- small UI helpers ---------- */
+const STATUS = {
+  GOOD:   { label: 'Good Lead',    icon: CheckCircle,  pill: 'bg-green-100 text-green-800',  ring: 'ring-green-100',  card: 'bg-green-50 border-green-200' },
+  BAD:    { label: 'Bad Lead',     icon: XCircle,      pill: 'bg-red-100 text-red-800',      ring: 'ring-red-100',    card: 'bg-red-50 border-red-200' },
+  UNCLEAR:{ label: 'Needs Review', icon: AlertTriangle,pill: 'bg-yellow-100 text-yellow-800',ring: 'ring-yellow-100', card: 'bg-yellow-50 border-yellow-200' },
+};
+
+const Pill = ({ status }) => {
+  const s = STATUS[status] || STATUS.UNCLEAR;
+  const Icon = s.icon;
+  return (
+    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${s.pill}`}>
+      <Icon className="w-3.5 h-3.5" />
+      {s.label}
+    </span>
+  );
+};
+
+const StatTile = ({ value, label, accentClass }) => (
+  <div className="bg-white rounded-xl shadow-sm border border-gray-100 p-4">
+    <div className={`text-3xl font-bold ${accentClass}`}>{value}</div>
+    <div className="text-sm text-gray-600">{label}</div>
+  </div>
+);
+
+/* ---------- main component ---------- */
+const CSVValidatorAnalysis = () => {
+  const [leads, setLeads] = useState([]);
+  const [validatedLeads, setValidatedLeads] = useState([]);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [currentProcessing, setCurrentProcessing] = useState('');
+  const [error, setError] = useState('');
+  const [processingIndex, setProcessingIndex] = useState(0);
+  const [fileInfo, setFileInfo] = useState(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  // UI state: filter/search/sort
+  const [verdictFilter, setVerdictFilter] = useState('ALL'); // ALL | GOOD | BAD | UNCLEAR
+  const [query, setQuery] = useState('');
+  const [sortKey, setSortKey] = useState('opportunity'); // opportunity | confidence | name
+  const [sortAsc, setSortAsc] = useState(false);
+
+  /* ---------- file handlers ---------- */
+  const handleFileUpload = (file) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.csv')) {
+      setError('Please upload a CSV file only.');
+      return;
+    }
+    setError('');
+    setValidatedLeads([]);
+    setIsProcessing(false);
+
+    Papa.parse(file, {
+      header: true,
+      skipEmptyLines: true,
+      dynamicTyping: true,
+      delimitersToGuess: [',', '\t', '|', ';'],
+      complete: (results) => {
+        if (results.errors?.length) console.warn('CSV parsing warnings:', results.errors);
+        const cleaned = results.data.map(row => {
+          const out = {};
+          for (const k of Object.keys(row)) out[(k || '').trim()] = row[k];
+          return out;
+        });
+        setLeads(cleaned);
+        setFileInfo({
+          fileName: file.name,
+          totalRows: cleaned.length,
+          columns: Object.keys(cleaned[0] || {}).map(c => c.trim())
+        });
+      },
+      error: (err) => setError(`Failed to parse CSV file: ${err.message}`)
+    });
+  };
+  const handleFileInputChange = (e) => { const f = e.target.files?.[0]; if (f) handleFileUpload(f); };
+  const handleDrop = (e) => { e.preventDefault(); setIsDragOver(false); const f = e.dataTransfer.files; if (f.length) handleFileUpload(f[0]); };
+  const handleDragOver = (e) => { e.preventDefault(); setIsDragOver(true); };
+  const handleDragLeave = (e) => { e.preventDefault(); setIsDragOver(false); };
+
+  /* ---------- AI call (OpenAI via your backend) ---------- */
+  const validateLeadWithAI = async (lead, index) => {
+    const companyName = lead['Company Name'] || lead['Company'] || `Lead ${index + 1}`;
+    setCurrentProcessing(`Analyzing "${companyName}"…`);
+    setProcessingIndex(index + 1);
+
+    try {
+      if (!API_BASE) throw new Error('NEXT_PUBLIC_API_BASE_URL is not set');
+
+      const resp = await fetch(`${API_BASE}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lead }) // send raw row so prompt sees original column names
+      });
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new Error(`Backend ${resp.status}: ${txt}`);
+      }
+
+      const data = await resp.json();
+      let text = (data?.content?.[0]?.text ?? '').trim();
+      text = text.replace(/```json\s*/i, '').replace(/```\s*$/i, '').trim();
+
+      let analysis;
+      try { analysis = JSON.parse(text); } catch { analysis = {}; }
+
+      const toStr = (v, fb) => (typeof v === 'string' && v.trim()) ? v.trim() : fb;
+      const toNum = (v, fb) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : fb;
+      };
+      const toArr = (v) => Array.isArray(v) ? v.filter(s => typeof s === 'string' && s.trim()) : [];
+      const toFreshness = (f) => {
+        if (!f || typeof f !== 'object') return null;
+        const age = toNum(
+          f.postAgeHours ?? f.ageHours ?? f.hours ?? f.post_age_hours ?? f.age_hours,
+          null
+        );
+        return {
+          ageHours: age,
+          isFresh: age !== null ? age <= 24 : null,
+          timestamp: toStr(f.timestamp, ''),
+          proofUrl: toStr(f.proofUrl ?? f.proof_url, ''),
+          status: toStr(f.status, age !== null ? (age <= 24 ? 'FRESH' : 'STALE') : '')
+        };
+      };
+
+      return {
+        verdict: toStr(analysis.verdict, 'UNCLEAR').toUpperCase(),
+        reasoning: toStr(analysis.reasoning, 'Insufficient information'),
+        confidence: toNum(analysis.confidence, 50),
+        keyFactors: toArr(analysis.key_factors),
+        redFlags: toArr(analysis.red_flags),
+        opportunityScore: toNum(analysis.opportunity_score, 50),
+        recommendedAction: toStr(analysis.recommended_action, 'Review manually'),
+        freshness: toFreshness(analysis.freshness)
+      };
+    } catch (err) {
+      console.error('AI analysis error:', err);
+      return {
+        verdict: 'UNCLEAR',
+        reasoning: 'AI analysis failed – backend/API error',
+        confidence: 0,
+        keyFactors: ['Technical error during analysis'],
+        redFlags: ['Could not complete AI validation'],
+        opportunityScore: 50,
+        recommendedAction: 'Manual review required'
+      };
+    }
+  };
+
+  const processAllLeads = async () => {
+    if (!leads.length) { setError('Load a CSV first.'); return; }
+    if (!API_BASE) { setError('Frontend misconfigured: NEXT_PUBLIC_API_BASE_URL is empty.'); return; }
+
+    setIsProcessing(true);
+    setValidatedLeads([]);
+    setProcessingIndex(0);
+
+    const results = [];
+    for (let i = 0; i < leads.length; i++) {
+      const ai = await validateLeadWithAI(leads[i], i);
+      results.push({ id: i + 1, ...leads[i], analysis: ai });
+      setValidatedLeads([...results]);
+      if (i < leads.length - 1) await new Promise(r => setTimeout(r, 1200));
+    }
+
+    setIsProcessing(false);
+    setCurrentProcessing('Validation complete!');
+    setProcessingIndex(0);
+  };
+
+  const exportResults = () => {
+    const csvData = [
+      ['Company Name','Industry Type','Phone Number','Post Code','Address 1','Address 2','County','AI Verdict','Confidence %','Opportunity Score','AI Reasoning','Key Factors','Red Flags','Recommended Action','Lead Statement','Proof URL'],
+      ...validatedLeads.map(lead => [
+        lead['Company Name'] || lead['Company'] || '',
+        lead['Industry Type'] || lead['Industry'] || '',
+        lead['Phone Number'] || lead['Phone'] || '',
+        lead['Post Code (Please Put The Full Postcode, Example: CH41 5LH)'] || lead['Post Code'] || '',
+        lead['Address 1 (Road/Street/Lane/Park/Industrial Estate)'] || lead['Address 1'] || '',
+        lead['Address 2 (Village/Town/City)'] || lead['Address 2'] || '',
+        lead['County'] || '',
+        lead.analysis.verdict,
+        lead.analysis.confidence,
+        lead.analysis.opportunityScore,
+        lead.analysis.reasoning,
+        lead.analysis.keyFactors.join('; '),
+        lead.analysis.redFlags.join('; '),
+        lead.analysis.recommendedAction,
+        lead['Lead Statement'] || '',
+        lead['Lead Proof URL'] || ''
+      ])
+    ];
+
+    const csvContent = csvData.map(row => row.map(f => `"${String(f).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url;
+    a.download = `validated_leads_${new Date().toISOString().split('T')[0]}.csv`; a.click();
+    window.URL.revokeObjectURL(url);
+  };
+
+  /* ---------- derived data: filter + search + sort ---------- */
+  const filtered = useMemo(() => {
+    let arr = validatedLeads;
+    if (verdictFilter !== 'ALL') arr = arr.filter(l => l.analysis.verdict === verdictFilter);
+    if (query.trim()) {
+      const q = query.trim().toLowerCase();
+      arr = arr.filter(l => {
+        const name = (l['Company Name'] || l['Company'] || '').toLowerCase();
+        const city = (l['Address 2 (Village/Town/City)'] || l['Address 2'] || '').toLowerCase();
+        const stmt = (l['Lead Statement'] || '').toLowerCase();
+        return name.includes(q) || city.includes(q) || stmt.includes(q);
+      });
+    }
+    const dir = sortAsc ? 1 : -1;
+    arr = [...arr].sort((a, b) => {
+      if (sortKey === 'name') {
+        const an = (a['Company Name'] || a['Company'] || '').toLowerCase();
+        const bn = (b['Company Name'] || b['Company'] || '').toLowerCase();
+        return an.localeCompare(bn) * dir;
+      }
+      if (sortKey === 'confidence') return (a.analysis.confidence - b.analysis.confidence) * dir;
+      return (a.analysis.opportunityScore - b.analysis.opportunityScore) * dir; // opportunity
+    });
+    return arr;
+  }, [validatedLeads, verdictFilter, query, sortKey, sortAsc]);
+
+  const statusCounts = {
+    GOOD: validatedLeads.filter(l => l.analysis.verdict === 'GOOD').length,
+    BAD: validatedLeads.filter(l => l.analysis.verdict === 'BAD').length,
+    UNCLEAR: validatedLeads.filter(l => l.analysis.verdict === 'UNCLEAR').length
+  };
+
+  /* ---------- error view ---------- */
+  if (error) {
+    return (
+      <div className="min-h-screen bg-gray-50 p-6">
+        <div className="max-w-4xl mx-auto">
+          <div className="bg-red-50 border border-red-200 rounded-xl p-6">
+            <h2 className="text-lg font-semibold text-red-900 mb-2">Error</h2>
+            <p className="text-red-700 mb-4">{error}</p>
+            <button
+              onClick={() => { setError(''); setFileInfo(null); setLeads([]); setValidatedLeads([]); }}
+              className="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-lg inline-flex items-center gap-2"
+            >
+              <RefreshCw className="w-4 h-4" /> Try Again
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ---------- render ---------- */
+  return (
+    <div className="min-h-screen bg-gray-50 p-6">
+      <div className="max-w-7xl mx-auto space-y-6">
+        {/* Header */}
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-3xl font-bold text-gray-900">CSV Lead Validation</h1>
+            <p className="text-gray-600">Upload a CSV and get AI-powered validation for UK B2B prospects.</p>
+          </div>
+          {validatedLeads.length > 0 && (
+            <div className="hidden md:flex items-center gap-3">
+              <button
+                onClick={() => { setFileInfo(null); setLeads([]); setValidatedLeads([]); setIsProcessing(false); }}
+                className="px-4 py-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 inline-flex items-center gap-2"
+              >
+                <Upload className="w-4 h-4" /> New File
+              </button>
+              <button
+                onClick={exportResults}
+                className="px-4 py-2 rounded-lg bg-green-600 hover:bg-green-700 text-white inline-flex items-center gap-2"
+              >
+                <Download className="w-4 h-4" /> Export
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Upload */}
+        {!fileInfo && (
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-8">
+            <div className="text-center max-w-xl mx-auto">
+              <h2 className="text-xl font-semibold text-gray-900 mb-4">Upload Your CSV</h2>
+              <div
+                className={`border-2 border-dashed rounded-xl p-12 transition-colors ${
+                  isDragOver ? 'border-blue-400 bg-blue-50' : 'border-gray-300 hover:border-gray-400'
+                }`}
+                onDrop={handleDrop} onDragOver={handleDragOver} onDragLeave={handleDragLeave}
+              >
+                <Upload className="w-12 h-12 text-gray-400 mx-auto mb-4" />
+                <p className="text-lg text-gray-600 mb-2">Drag & drop your CSV here</p>
+                <p className="text-sm text-gray-500 mb-4">or</p>
+                <label className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-lg font-medium cursor-pointer inline-flex items-center gap-2">
+                  <FileIcon className="w-4 h-4" /> Choose CSV File
+                  <input type="file" accept=".csv" onChange={handleFileInputChange} className="hidden" />
+                </label>
+              </div>
+              <p className="text-sm text-gray-500 mt-4">CSV should include company, location, postcode and phone.</p>
+            </div>
+          </div>
+        )}
+
+        {/* File summary + actions */}
+        {fileInfo && (
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <FileText className="w-6 h-6 text-blue-600" />
+                <div>
+                  <h3 className="text-lg font-semibold text-gray-900">{fileInfo.fileName}</h3>
+                  <p className="text-gray-600">{fileInfo.totalRows} leads • {fileInfo.columns.length} columns</p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {validatedLeads.length === 0 && !isProcessing && (
+                  <button onClick={processAllLeads} className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg inline-flex items-center gap-2">
+                    {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Brain className="w-4 h-4" />} Start AI Validation
+                  </button>
+                )}
+                {validatedLeads.length > 0 && validatedLeads.length === leads.length && (
+                  <button onClick={exportResults} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg inline-flex items-center gap-2">
+                    <Download className="w-4 h-4" /> Export Results
+                  </button>
+                )}
+                <button
+                  onClick={() => { setFileInfo(null); setLeads([]); setValidatedLeads([]); setIsProcessing(false); setError(''); }}
+                  className="px-4 py-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-gray-700 inline-flex items-center gap-2"
+                >
+                  <Upload className="w-4 h-4" /> Upload New File
+                </button>
+              </div>
+            </div>
+
+            {/* Detected columns */}
+            <div className="mt-4 bg-gray-50 rounded-lg p-3 text-sm">
+              <span className="font-medium text-gray-700">Detected Columns: </span>
+              <span className="text-gray-600">
+                {fileInfo.columns.slice(0, 8).join(', ')}
+                {fileInfo.columns.length > 8 && ` +${fileInfo.columns.length - 8} more`}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Progress */}
+        {isProcessing && (
+          <div className="bg-white rounded-xl shadow-sm border border-blue-200 p-6">
+            <div className="bg-blue-50 p-4 rounded-lg">
+              <div className="flex items-center gap-3 mb-3">
+                <Clock className="w-5 h-5 text-blue-600 animate-spin" />
+                <span className="font-medium text-blue-900">AI validation in progress</span>
+              </div>
+              <p className="text-sm text-blue-800 mb-3">{currentProcessing}</p>
+              <div className="space-y-2">
+                <div className="bg-blue-200 rounded-full h-3 overflow-hidden">
+                  <div className="bg-blue-600 h-3 transition-all" style={{ width: `${(validatedLeads.length / Math.max(1, leads.length)) * 100}%` }} />
+                </div>
+                <div className="flex justify-between text-xs text-blue-700">
+                  <span>{validatedLeads.length} of {leads.length} analyzed</span>
+                  <span>{Math.round((validatedLeads.length / Math.max(1, leads.length)) * 100)}% complete</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Summary tiles */}
+        {validatedLeads.length > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <StatTile value={validatedLeads.length} label="Analyzed" accentClass="text-gray-900" />
+            <StatTile value={statusCounts.GOOD} label="Good Leads" accentClass="text-green-600" />
+            <StatTile value={statusCounts.BAD} label="Bad Leads" accentClass="text-red-600" />
+            <StatTile value={statusCounts.UNCLEAR} label="Needs Review" accentClass="text-yellow-600" />
+          </div>
+        )}
+
+        {/* Toolbar */}
+        {validatedLeads.length > 0 && (
+          <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 flex flex-col md:flex-row md:items-center gap-3">
+            <div className="relative flex-1">
+              <Search className="absolute left-3 top-2.5 w-4 h-4 text-gray-400" />
+              <input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search company, city or statement…"
+                className="w-full pl-9 pr-3 py-2 rounded-lg border border-gray-300 focus:outline-none focus:ring-2 focus:ring-blue-200"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <Filter className="w-4 h-4 text-gray-500" />
+              <select
+                value={verdictFilter}
+                onChange={(e) => setVerdictFilter(e.target.value)}
+                className="rounded-lg border border-gray-300 px-3 py-2 bg-white"
+              >
+                <option value="ALL">All</option>
+                <option value="GOOD">Good</option>
+                <option value="BAD">Bad</option>
+                <option value="UNCLEAR">Needs review</option>
+              </select>
+              <button
+                onClick={() => { setSortAsc(k => !k); }}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-50"
+                title="Toggle sort direction"
+              >
+                <ArrowUpDown className="w-4 h-4" />
+                {sortAsc ? 'Asc' : 'Desc'}
+              </button>
+              <select
+                value={sortKey}
+                onChange={(e) => setSortKey(e.target.value)}
+                className="rounded-lg border border-gray-300 px-3 py-2 bg-white"
+              >
+                <option value="opportunity">Sort: Opportunity</option>
+                <option value="confidence">Sort: Confidence</option>
+                <option value="name">Sort: Name</option>
+              </select>
+            </div>
+          </div>
+        )}
+
+        {/* Lead list */}
+        {validatedLeads.length > 0 && (
+          <div className="space-y-4">
+            {filtered.map((lead) => {
+              const status = STATUS[lead.analysis.verdict] || STATUS.UNCLEAR;
+              const Icon = status.icon;
+              const city = lead['Address 2 (Village/Town/City)'] || lead['Address 2'] || '';
+              const postcode = lead['Post Code (Please Put The Full Postcode, Example: CH41 5LH)'] || lead['Post Code'] || 'No postcode';
+              const phone = lead['Phone Number'] || lead['Phone'];
+              const freshness = lead.analysis.freshness;
+              const ageHours = freshness?.ageHours;
+
+              return (
+                <div key={lead.id} className={`rounded-xl border ${status.card} ring-1 ${status.ring} p-6`}>
+                  {/* Header */}
+                  <div className="flex items-start justify-between gap-4 mb-4">
+                    <div className="flex items-start gap-3">
+                      <Icon className="w-5 h-5 mt-0.5 text-current opacity-90" />
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-lg font-semibold text-gray-900">{lead['Company Name'] || lead['Company'] || 'Unnamed Company'}</h3>
+                          <Pill status={lead.analysis.verdict} />
+                        </div>
+                        <div className="mt-1 text-sm text-gray-600 flex flex-col sm:flex-row sm:items-center sm:gap-3">
+                          <span>{lead['Industry Type'] || lead['Industry'] || 'Unknown Industry'}</span>
+                          <span className="hidden sm:inline">•</span>
+                          <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5" /> {city}{postcode ? `, ${postcode}` : ''}</span>
+                          {phone && (<span className="hidden sm:inline">•</span>)}
+                          {phone && (<span className="inline-flex items-center gap-1"><Phone className="w-3.5 h-3.5" /> {phone}</span>)}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-sm text-gray-600">Confidence</div>
+                      <div className="text-lg font-semibold text-gray-900">{lead.analysis.confidence}%</div>
+                      <div className="mt-2 text-sm text-gray-600">Opportunity</div>
+                      <div className="text-lg font-semibold text-gray-900">{lead.analysis.opportunityScore}/100</div>
+                    </div>
+                  </div>
+
+                  {/* Reasoning & details */}
+                  <div className="grid md:grid-cols-2 gap-6">
+                    <div>
+                      <h4 className="font-medium text-gray-900 mb-2">🤖 AI Analysis</h4>
+                      <div className="bg-white/70 border border-gray-100 rounded-lg p-3 text-sm text-gray-700">
+                        <p className="mb-2">{lead.analysis.reasoning}</p>
+                        <div>
+                          <span className="font-medium text-gray-800">Recommended Action:</span>
+                          <p className="text-gray-700">{lead.analysis.recommendedAction}</p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-3">
+                      {freshness && ageHours !== null && (
+                        <div>
+                          <h4 className="font-medium text-gray-900 mb-2">⏱️ Freshness</h4>
+                          <p className={`text-sm font-medium ${freshness.isFresh ? 'text-green-700' : 'text-red-700'}`}>
+                            {ageHours}h old — {freshness.isFresh ? 'within 24h' : 'over 24h (auto BAD)'}
+                          </p>
+                          {freshness.proofUrl && (
+                            <a
+                              href={freshness.proofUrl}
+                              target="_blank"
+                              rel="noopener"
+                              className="text-xs text-blue-600 underline"
+                            >
+                              View Post
+                            </a>
+                          )}
+                        </div>
+                      )}
+                      {!!lead.analysis.keyFactors.length && (
+                        <div>
+                          <h4 className="font-medium text-gray-900 mb-2">✅ Key Factors</h4>
+                          <ul className="list-disc list-inside text-sm text-gray-700 space-y-1">
+                            {lead.analysis.keyFactors.map((f, i) => <li key={i}>{f}</li>)}
+                          </ul>
+                        </div>
+                      )}
+                      {!!lead.analysis.redFlags.length && (
+                        <div>
+                          <h4 className="font-medium text-red-700 mb-2">⚠️ Red Flags</h4>
+                          <ul className="list-disc list-inside text-sm text-red-600 space-y-1">
+                            {lead.analysis.redFlags.map((f, i) => <li key={i}>{f}</li>)}
+                          </ul>
+                        </div>
+                      )}
+                      {lead['Lead Statement'] && (
+                        <div>
+                          <h4 className="font-medium text-gray-900 mb-2">📝 Lead Statement</h4>
+                          <p className="text-sm text-gray-600 italic">&quot;{lead['Lead Statement']}&quot;</p>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Completion banner */}
+        {validatedLeads.length > 0 && validatedLeads.length === leads.length && (
+          <div className="bg-green-50 border border-green-200 rounded-xl p-6">
+            <div className="flex items-center gap-3 mb-2">
+              <CheckCircle className="w-6 h-6 text-green-600" />
+              <span className="text-lg font-semibold text-green-900">Validation Complete</span>
+            </div>
+            <p className="text-sm text-green-800">
+              ✅ All {leads.length} leads analyzed. 🎯 <strong>{statusCounts.GOOD} high-quality leads</strong> identified.
+              Use <em>Export</em> to download detailed results.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default CSVValidatorAnalysis;
