@@ -385,50 +385,72 @@ export default function LeadValidatorUI() {
     setValidatedLeads([]);
     setIsProcessing(false);
 
-    const headerTracker = new Map();
-    const duplicateHeaders = new Set();
-    const emptyHeaderIndexes = [];
-
     Papa.parse(file, {
       header: true,
       skipEmptyLines: true,
       dynamicTyping: true,
       delimitersToGuess: [',', '\t', '|', ';'],
       transformHeader: (header, index) => {
-        const rawHeader = typeof header === 'string' ? header : '';
-        const trimmed = rawHeader.trim();
+        // Clean header: remove BOM, trim whitespace, handle edge cases
+        let cleanedHeader = typeof header === 'string' ? header : '';
 
-        if (!trimmed) {
-          emptyHeaderIndexes.push(index + 1);
+        // Remove BOM (Byte Order Mark) if present at start of first header
+        if (index === 0 && cleanedHeader.charCodeAt(0) === 0xFEFF) {
+          cleanedHeader = cleanedHeader.substring(1);
+        }
+
+        // Trim and normalize whitespace
+        cleanedHeader = cleanedHeader.trim().replace(/\s+/g, ' ');
+
+        // Return empty marker if no content
+        if (!cleanedHeader) {
           return `__empty_column_${index + 1}`;
         }
 
-        const normalized = trimmed.toLowerCase();
-        const count = headerTracker.get(normalized) || 0;
-        headerTracker.set(normalized, count + 1);
-
-        if (count > 0) {
-          duplicateHeaders.add(trimmed);
-          return `${trimmed}__duplicate_${count + 1}`;
-        }
-
-        return trimmed;
+        return cleanedHeader;
       },
       complete: (results) => {
-        if (emptyHeaderIndexes.length > 0) {
-          setError('Some column headers are missing. Please ensure every column has a unique name.');
+        // Check for empty headers
+        const headers = results.meta.fields || [];
+        const emptyHeaders = headers.filter(h => h.startsWith('__empty_column_'));
+
+        if (emptyHeaders.length > 0) {
+          const emptyIndexes = emptyHeaders.map(h => h.split('_').pop()).join(', ');
+          setError(
+            `Missing column headers at positions: ${emptyIndexes}. ` +
+            `Please ensure every column has a unique name.`
+          );
           setLeads([]);
           setFileInfo(null);
           return;
         }
+
+        // Check for actual duplicates (case-insensitive)
+        const headerTracker = new Map();
+        const duplicateHeaders = new Set();
+
+        headers.forEach(header => {
+          const normalized = header.toLowerCase();
+          if (headerTracker.has(normalized)) {
+            duplicateHeaders.add(header);
+          } else {
+            headerTracker.set(normalized, header);
+          }
+        });
 
         if (duplicateHeaders.size > 0) {
-          setError(`Duplicate column headers found: ${Array.from(duplicateHeaders).join(', ')}`);
+          const duplicateList = Array.from(duplicateHeaders).join(', ');
+          setError(
+            `Duplicate column headers detected: ${duplicateList}. ` +
+            `Each column must have a unique name. Please check your CSV file and ` +
+            `ensure no column headers are repeated (comparison is case-insensitive).`
+          );
           setLeads([]);
           setFileInfo(null);
           return;
         }
 
+        // Log parsing warnings for debugging
         if (results.errors?.length) {
           console.warn('CSV parsing warnings:', results.errors);
         }
